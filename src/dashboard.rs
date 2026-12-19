@@ -59,6 +59,10 @@ pub fn router(admin: Arc<Admin>) -> Router {
         .route("/dashboard/limit/pasang", post(limit_set))
         .route("/dashboard/limit/hapus", post(limit_rm))
         .route("/dashboard/saldo", post(refresh_balance))
+        .route("/dashboard/akun/tambah", post(upstream_add))
+        .route("/dashboard/akun/hapus", post(upstream_remove))
+        .route("/dashboard/akun/aktif", post(upstream_toggle))
+        .route("/dashboard/akun/geser", post(upstream_move))
         .with_state(admin)
 }
 
@@ -291,6 +295,96 @@ async fn refresh_balance(State(admin): State<Arc<Admin>>, headers: HeaderMap) ->
     back("Saldo dibaca ulang.")
 }
 
+#[derive(Deserialize)]
+struct UpstreamForm {
+    nama: String,
+    #[serde(default)]
+    kunci: String,
+    #[serde(default)]
+    posisi: String,
+    #[serde(default)]
+    aktif: String,
+    #[serde(default)]
+    arah: String,
+}
+
+fn back_accounts(msg: &str) -> Response {
+    Redirect::to(&format!("/dashboard?pesan={}#akun", urlencode(msg))).into_response()
+}
+
+async fn upstream_add(State(admin): State<Arc<Admin>>, headers: HeaderMap, Form(f): Form<UpstreamForm>) -> Response {
+    if let Some(r) = guard(&admin, &headers) {
+        return r;
+    }
+    let name = f.nama.trim();
+    let store = &admin.gw.store;
+    if let Err(e) = store.add_manual_key(name, &f.kunci) {
+        return back_accounts(&format!("Gagal menambah kunci: {e}"));
+    }
+    if let Ok(p) = f.posisi.trim().parse::<usize>() {
+        let _ = store.move_upstream_key(name, p);
+    }
+    admin.gw.reload_keys().await;
+    let msg = match admin.gw.pool.get(name) {
+        Some(c) => match c.wallet_balance(&admin.gw.cfg.upstream.wallet_url).await {
+            Some(b) => {
+                admin.gw.pool.set_balance(name, b);
+                format!("Kunci {name} ditambahkan, saldo ${b:.2}.")
+            }
+            None => format!("Kunci {name} ditambahkan, tapi saldonya belum terbaca. Periksa lagi kuncinya kalau tetap kosong."),
+        },
+        None => format!("Kunci {name} ditambahkan."),
+    };
+    back_accounts(&msg)
+}
+
+async fn upstream_remove(State(admin): State<Arc<Admin>>, headers: HeaderMap, Form(f): Form<UpstreamForm>) -> Response {
+    if let Some(r) = guard(&admin, &headers) {
+        return r;
+    }
+    match admin.gw.store.remove_upstream_key(&f.nama) {
+        Ok(()) => {
+            admin.gw.reload_keys().await;
+            back_accounts(&format!("Kunci {} dihapus.", f.nama))
+        }
+        Err(e) => back_accounts(&format!("Gagal menghapus: {e}")),
+    }
+}
+
+async fn upstream_toggle(State(admin): State<Arc<Admin>>, headers: HeaderMap, Form(f): Form<UpstreamForm>) -> Response {
+    if let Some(r) = guard(&admin, &headers) {
+        return r;
+    }
+    let on = f.aktif == "1";
+    match admin.gw.store.set_upstream_enabled(&f.nama, on) {
+        Ok(()) => {
+            admin.gw.reload_keys().await;
+            back_accounts(&format!("Kunci {} {}.", f.nama, if on { "aktif" } else { "nonaktif" }))
+        }
+        Err(e) => back_accounts(&format!("Gagal mengubah: {e}")),
+    }
+}
+
+async fn upstream_move(State(admin): State<Arc<Admin>>, headers: HeaderMap, Form(f): Form<UpstreamForm>) -> Response {
+    if let Some(r) = guard(&admin, &headers) {
+        return r;
+    }
+    let store = &admin.gw.store;
+    let rows = store.list_upstream_keys().unwrap_or_default();
+    let Some(idx) = rows.iter().position(|r| r.name == f.nama) else { return back_accounts("Kunci tidak ada.") };
+    let target = match f.arah.as_str() {
+        "naik" => idx.max(1),     // posisi 1-based: satu di atas posisi sekarang
+        _ => idx + 2,
+    };
+    match store.move_upstream_key(&f.nama, target) {
+        Ok(()) => {
+            admin.gw.reload_keys().await;
+            back_accounts(&format!("Urutan kunci {} diubah.", f.nama))
+        }
+        Err(e) => back_accounts(&format!("Gagal mengubah urutan: {e}")),
+    }
+}
+
 // ---------------------------------------------------------------------------------
 // Tampilan
 
@@ -349,6 +443,7 @@ input:focus,select:focus,button:focus-visible{outline:2px solid var(--act);outli
 button{font:700 13px var(--sans);padding:8px 14px;border:0;background:var(--act);color:#fff;border-radius:3px;cursor:pointer;min-height:36px}
 button.ghost{background:transparent;color:var(--ink);border:1px solid var(--rule);font-weight:600;padding:5px 10px;min-height:30px}
 button.ghost:hover{border-color:var(--ink)}
+button:disabled{opacity:.35;cursor:default}
 button.danger{background:transparent;color:var(--bad);border:1px solid currentColor;font-weight:600;padding:5px 10px;min-height:30px}
 a{color:var(--act)}
 .login{max-width:380px;margin:16vh auto;padding:0 20px}
@@ -414,22 +509,32 @@ pub fn render(admin: &Admin, message: Option<&str>, new_key: Option<(&str, &str)
     }
 
     // Akun TinyFish
+    let rows = store.list_upstream_keys().unwrap_or_default();
+    let status: std::collections::HashMap<String, crate::pool::KeyStatus> =
+        gw.pool.status().into_iter().map(|s| (s.name.clone(), s)).collect();
+    let active = rows.iter().filter(|r| r.enabled).count();
     let _ = write!(
         b,
-        "<h2>Akun TinyFish <span>urutan = urutan fallback; saldo minimum ${:.2} untuk layanan berbayar</span></h2>\
-         <div class=\"scroll\"><table><tr><th>#</th><th>Akun</th><th class=\"n\">Saldo</th><th>Status</th></tr>",
+        "<h2 id=\"akun\">Akun TinyFish <span>{} kunci, {active} aktif; urutan = urutan fallback; saldo minimum ${:.2} untuk layanan berbayar</span></h2>\
+         <div class=\"scroll\"><table><tr><th>#</th><th>Akun</th><th>Kunci</th><th>Asal</th><th class=\"n\">Saldo</th><th>Status</th><th>Urutan</th><th></th></tr>",
+        rows.len(),
         gw.cfg.fallback.min_balance_usd
     );
-    for (i, s) in gw.pool.status().iter().enumerate() {
-        let saldo = match s.balance_usd {
+    let mut first_active = true;
+    for (i, row) in rows.iter().enumerate() {
+        let st = status.get(&row.name);
+        let saldo = match st.and_then(|s| s.balance_usd) {
             Some(x) if x < gw.cfg.fallback.min_balance_usd => format!("<span class=\"warn\">${x:.2}</span>"),
             Some(x) => format!("${x:.2}"),
-            None => "<span class=\"muted\">belum terbaca</span>".into(),
+            None if row.enabled => "<span class=\"muted\">belum terbaca</span>".into(),
+            None => String::new(),
         };
-        let status = if s.resting.is_empty() {
-            "<span class=\"ok\">siap</span>".to_string()
-        } else {
-            s.resting
+        let state = match st {
+            _ if !row.enabled => "<span class=\"muted\">nonaktif</span>".to_string(),
+            None => "<span class=\"bad\">kunci kosong di .env</span>".to_string(),
+            Some(s) if s.resting.is_empty() => "<span class=\"ok\">siap</span>".to_string(),
+            Some(s) => s
+                .resting
                 .iter()
                 .map(|r| {
                     let scope = if r.scope == "*" { "semua layanan".to_string() } else { esc(&r.scope) };
@@ -440,18 +545,64 @@ pub fn render(admin: &Admin, message: Option<&str>, new_key: Option<(&str, &str)
                     )
                 })
                 .collect::<Vec<_>>()
-                .join("<br>")
+                .join("<br>"),
         };
-        let label = if i == 0 { " <span class=\"muted\">utama</span>" } else { "" };
+        let label = if row.enabled && st.is_some() && first_active {
+            first_active = false;
+            " <span class=\"muted\">utama</span>"
+        } else {
+            ""
+        };
+        let name = esc(&row.name);
+        let source = match (&row.source[..], &row.env_var) {
+            ("env", Some(v)) => format!("config <span class=\"mono muted\">{}</span>", esc(v)),
+            _ => "manual".to_string(),
+        };
+        let hidden = format!("<input type=\"hidden\" name=\"nama\" value=\"{name}\">");
+        let mv = |dir: &str, label: &str, disabled: bool| {
+            format!(
+                "<form class=\"inline\" method=\"post\" action=\"/dashboard/akun/geser\">{hidden}<input type=\"hidden\" name=\"arah\" value=\"{dir}\">\
+                 <button class=\"ghost\" title=\"{label}\" aria-label=\"{label}\"{}>{}</button></form>",
+                if disabled { " disabled" } else { "" },
+                if dir == "naik" { "↑" } else { "↓" }
+            )
+        };
+        let toggle = format!(
+            "<form class=\"inline\" method=\"post\" action=\"/dashboard/akun/aktif\">{hidden}<input type=\"hidden\" name=\"aktif\" value=\"{}\">\
+             <button class=\"ghost\">{}</button></form>",
+            if row.enabled { "0" } else { "1" },
+            if row.enabled { "Nonaktifkan" } else { "Aktifkan" }
+        );
+        let remove = if row.source == "manual" {
+            format!(
+                " <form class=\"inline\" method=\"post\" action=\"/dashboard/akun/hapus\">{hidden}<button class=\"danger\">Hapus</button></form>"
+            )
+        } else {
+            String::new()
+        };
         let _ = write!(
             b,
-            "<tr><td class=\"mono\">{}</td><td>{}{label}</td><td class=\"n\">{saldo}</td><td>{status}</td></tr>",
+            "<tr><td class=\"mono\">{}</td><td>{name}{label}</td><td class=\"mono\">{}</td><td>{source}</td><td class=\"n\">{saldo}</td>\
+             <td>{state}</td><td>{}{}</td><td>{toggle}{remove}</td></tr>",
             i + 1,
-            esc(&s.name)
+            esc(&row.hint),
+            mv("naik", "Naikkan", i == 0),
+            mv("turun", "Turunkan", i + 1 == rows.len()),
         );
     }
-    b.push_str(
-        "</table></div><form method=\"post\" action=\"/dashboard/saldo\" style=\"margin-top:8px\"><button class=\"ghost\">Baca ulang saldo</button></form>",
+    if rows.is_empty() {
+        b.push_str("<tr><td colspan=\"8\" class=\"muted\">Belum ada kunci TinyFish. Tambahkan di bawah ini.</td></tr>");
+    }
+    let _ = write!(
+        b,
+        "</table></div><form class=\"row\" method=\"post\" action=\"/dashboard/akun/tambah\">\
+         <label>Nama akun<input name=\"nama\" required pattern=\"[A-Za-z0-9._\\-]+\" maxlength=\"40\" placeholder=\"akun{}\"></label>\
+         <label>Kunci TinyFish<input type=\"password\" name=\"kunci\" required size=\"34\" autocomplete=\"off\" placeholder=\"sk-tinyfish-…\"></label>\
+         <label>Posisi<input name=\"posisi\" inputmode=\"numeric\" size=\"4\" placeholder=\"akhir\"></label>\
+         <button>Tambah kunci</button>\
+         <span class=\"muted\" style=\"flex-basis:100%;font-size:13px\">Kunci manual disimpan di basis data gateway dan tidak pernah tampil lagi utuh.</span></form>\
+         <form method=\"post\" action=\"/dashboard/saldo\" style=\"margin-top:8px\"><button class=\"ghost\">Baca ulang saldo</button></form>",
+        rows.len() + 1
     );
 
     // Agen

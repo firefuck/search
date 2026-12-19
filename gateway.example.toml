@@ -6,7 +6,10 @@ wallet_url = "https://agent.tinyfish.ai/v1/wallet"
 # Otomasi sinkron (run_web_automation) bisa berjalan lama.
 timeout_secs = 600
 
-# Urutan = urutan fallback. Kunci pertama adalah kunci utama.
+# Kunci dari .env. Boleh berapa pun, atau tidak sama sekali kalau semua kunci
+# ditambahkan manual lewat dashboard / `search-gateway upstream add`. Urutan awal
+# mengikuti file ini; setelah itu urutan dan status aktif diatur dari dashboard atau
+# `search-gateway upstream move|enable|disable`.
 [[upstream.keys]]
 name = "utama"
 env = "TINYFISH_KEY_1"

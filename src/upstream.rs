@@ -43,6 +43,15 @@ impl UpstreamClient {
         UpstreamClient { name, key, url, http, session: Mutex::new(None), next_id: AtomicU64::new(1) }
     }
 
+    pub fn has_key(&self, key: &str) -> bool {
+        crate::access::constant_time_eq(self.key.as_bytes(), key.as_bytes())
+    }
+
+    /// Empat karakter terakhir kunci, untuk ditampilkan.
+    pub fn hint(&self) -> String {
+        key_hint(&self.key)
+    }
+
     /// Kirim satu permintaan JSON-RPC dan kembalikan isi `result`-nya.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, UpstreamError> {
         self.ensure_session().await?;
@@ -173,6 +182,11 @@ impl UpstreamClient {
             _ => None,
         }
     }
+}
+
+pub fn key_hint(key: &str) -> String {
+    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
 }
 
 fn classify_reqwest(e: reqwest::Error) -> UpstreamError {

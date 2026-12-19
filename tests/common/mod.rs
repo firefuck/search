@@ -114,6 +114,10 @@ impl Mock {
 
 fn key_name(headers: &HeaderMap) -> Option<String> {
     let k = headers.get("x-api-key")?.to_str().ok()?;
+    // Kunci manual di tes: "sk-mock-<nama>" dikenali sebagai akun <nama>.
+    if let Some(name) = k.strip_prefix("sk-mock-") {
+        return Some(name.to_string());
+    }
     Some(
         match k {
             "k1" => "utama",

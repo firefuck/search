@@ -1,7 +1,7 @@
 //! Kumpulan kunci TinyFish: urutan fallback, jeda setelah gagal, dan saldo terakhir.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::upstream::{UpstreamClient, UpstreamError};
@@ -11,7 +11,7 @@ use crate::upstream::{UpstreamClient, UpstreamError};
 const ALL: &str = "*";
 
 pub struct KeyPool {
-    pub clients: Vec<Arc<UpstreamClient>>,
+    clients: RwLock<Vec<Arc<UpstreamClient>>>,
     state: Mutex<PoolState>,
     cooldown: Duration,
     min_balance: f64,
@@ -57,15 +57,25 @@ pub enum Scope {
 
 impl KeyPool {
     pub fn new(clients: Vec<Arc<UpstreamClient>>, cooldown: Duration, min_balance: f64, paid_groups: Vec<String>) -> Self {
-        KeyPool { clients, state: Mutex::new(PoolState::default()), cooldown, min_balance, paid_groups }
+        KeyPool { clients: RwLock::new(clients), state: Mutex::new(PoolState::default()), cooldown, min_balance, paid_groups }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, PoolState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Kunci aktif saat ini, dalam urutan fallback.
+    pub fn clients(&self) -> Vec<Arc<UpstreamClient>> {
+        self.clients.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Ganti daftar kunci (setelah kunci ditambah, diurutkan ulang, dimatikan atau dihapus).
+    pub fn set_clients(&self, clients: Vec<Arc<UpstreamClient>>) {
+        *self.clients.write().unwrap_or_else(|e| e.into_inner()) = clients;
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<UpstreamClient>> {
-        self.clients.iter().find(|c| c.name == name).cloned()
+        self.clients().into_iter().find(|c| c.name == name)
     }
 
     /// Urutan kunci untuk panggilan baru di kelompok `group`. Kunci yang sedang
@@ -77,7 +87,7 @@ impl KeyPool {
         let paid = self.paid_groups.iter().any(|g| g == group);
         let mut ready = Vec::new();
         let mut later = Vec::new();
-        for c in &self.clients {
+        for c in &self.clients() {
             let resting = [ALL, group].iter().any(|scope| {
                 st.cooldowns.get(&(c.name.clone(), scope.to_string())).is_some_and(|(until, _)| *until > now)
             });
@@ -117,7 +127,7 @@ impl KeyPool {
     pub fn status(&self) -> Vec<KeyStatus> {
         let now = Instant::now();
         let st = self.state();
-        self.clients
+        self.clients()
             .iter()
             .map(|c| KeyStatus {
                 name: c.name.clone(),

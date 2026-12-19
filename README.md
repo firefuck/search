@@ -6,6 +6,11 @@ C-lite, Hermes dan OpenClaw. Gateway tersambung ke MCP resmi TinyFish
 
 ## Yang dilakukan
 
+- **Kunci TinyFish tanpa batas jumlah.** Kunci bisa ditulis di `gateway.toml` (nilainya
+  dari `.env`) atau ditambahkan manual lewat dashboard dan perintah `upstream add`. Semua
+  kunci masuk satu urutan fallback yang bisa diubah, dan tiap kunci bisa dinonaktifkan
+  tanpa dihapus. Kunci manual disimpan di basis data gateway (file dibuat hanya bisa
+  dibaca pemiliknya) dan hanya tampil sebagai empat karakter terakhirnya.
 - **Fallback kunci.** Kunci TinyFish dipakai berurutan, bukan bergantian. Kunci utama
   dipakai selama sehat. Kalau gagal, panggilan baru pindah ke kunci berikutnya dan kunci
   yang gagal diistirahatkan dulu:
@@ -65,8 +70,8 @@ C-lite, Hermes dan OpenClaw. Gateway tersambung ke MCP resmi TinyFish
 - **Log.** Setiap panggilan dicatat: waktu, agen, tool, kunci TinyFish yang menjawab,
   status (`ok`, `error`, `ditolak`), durasi, perkiraan biaya dan catatan error.
 
-- **Dashboard.** Halaman `/dashboard` di server HTTP: saldo dan status istirahat tiap akun
-  TinyFish, kunci agen (buat, ganti, cabut, ubah izin), limit request dan biaya beserta
+- **Dashboard.** Halaman `/dashboard` di server HTTP: kunci TinyFish (tambah manual,
+  naikkan/turunkan urutan, aktif/nonaktif, hapus) dengan saldo dan status istirahatnya, kunci agen (buat, ganti, cabut, ubah izin), limit request dan biaya beserta
   pemakaiannya, log 100 panggilan terakhir per agen, dan tabel harga. Dirender di server
   tanpa JavaScript, ikut tema terang/gelap perangkat. Aktif hanya kalau
   `SEARCH_GATEWAY_ADMIN_TOKEN` diisi; masuk dengan token itu.
@@ -96,6 +101,21 @@ search-gateway limit list
 search-gateway usage
 search-gateway log -n 50 --agent clite
 ```
+
+Kelola kunci TinyFish (berapa pun jumlahnya):
+
+```bash
+search-gateway upstream list
+search-gateway upstream add akun4             # lalu tempel kuncinya (tidak masuk riwayat shell)
+search-gateway upstream add akun5 --posisi 1  # langsung jadi kunci utama
+search-gateway upstream move akun4 2
+search-gateway upstream disable cadangan1
+search-gateway upstream enable cadangan1
+search-gateway upstream rm akun5              # hanya kunci manual
+```
+
+Server yang sedang jalan membaca perubahan dari perintah ini dalam 15 detik; perubahan
+dari dashboard langsung berlaku.
 
 Perintah lain: `key list`, `key revoke <agen>`, `key rotate <agen>`,
 `key tools <agen> <daftar|*>`, `limit rm <agen> --per <jendela> --tool <lingkup>`.

@@ -42,6 +42,9 @@ enum Cmd {
     /// Kelola kunci agen.
     #[command(subcommand)]
     Key(KeyCmd),
+    /// Kelola kunci TinyFish: tambah manual, urutkan, aktif/nonaktif, hapus.
+    #[command(subcommand)]
+    Upstream(UpstreamCmd),
     /// Kelola limit request agen.
     #[command(subcommand)]
     Limit(LimitCmd),
@@ -73,6 +76,28 @@ enum KeyCmd {
     Rotate { name: String },
     /// Ubah izin tool agen. Pakai * untuk semua tool.
     Tools { name: String, tools: String },
+}
+
+#[derive(Subcommand)]
+enum UpstreamCmd {
+    /// Daftar kunci TinyFish dalam urutan fallback.
+    List,
+    /// Tambah kunci TinyFish. Kuncinya dibaca dari stdin supaya tidak masuk riwayat shell:
+    /// `search-gateway upstream add akun4`, lalu tempel kuncinya.
+    Add {
+        name: String,
+        /// Posisi di urutan fallback (1 = utama). Default: paling belakang.
+        #[arg(long)]
+        posisi: Option<usize>,
+    },
+    /// Hapus kunci manual. Kunci dari gateway.toml dihapus di file itu.
+    Rm { name: String },
+    /// Aktifkan kunci.
+    Enable { name: String },
+    /// Nonaktifkan kunci tanpa menghapusnya.
+    Disable { name: String },
+    /// Pindahkan kunci ke posisi tertentu (1 = utama).
+    Move { name: String, posisi: usize },
 }
 
 #[derive(Subcommand)]
@@ -138,8 +163,16 @@ async fn main() -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     let store = Arc::new(Store::open(Path::new(&cfg.storage.path))?);
 
-    // Perintah admin tidak butuh kunci TinyFish.
+    // Perintah admin tidak memanggil TinyFish.
     match &cli.cmd {
+        Cmd::Upstream(cmd) => {
+            let listed: Vec<(String, String, Option<String>)> = {
+                let secrets: std::collections::HashMap<_, _> = cfg.resolve_keys().into_iter().collect();
+                cfg.upstream.keys.iter().map(|k| (k.name.clone(), k.env.clone(), secrets.get(&k.name).cloned())).collect()
+            };
+            store.sync_env_keys(&listed)?;
+            return upstream_cmd(&store, cmd);
+        }
         Cmd::Key(cmd) => return key_cmd(&store, cmd),
         Cmd::Limit(cmd) => return limit_cmd(&store, cmd),
         Cmd::Usage => {
@@ -176,18 +209,23 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    let keys = cfg.resolve_keys()?;
+    let keys = cfg.resolve_keys();
     let gw = Arc::new(Gateway::new(cfg, keys, store));
+    if gw.pool.clients().is_empty() {
+        tracing::warn!("belum ada kunci TinyFish aktif; tambahkan di .env, dashboard, atau `search-gateway upstream add`");
+    }
     match cli.cmd {
         Cmd::Serve { listen } => {
             let listen = listen.unwrap_or_else(|| gw.cfg.server.listen.clone());
             gw.spawn_balance_loop();
+            gw.spawn_reload_loop();
             server::serve_http(gw, &listen).await
         }
         Cmd::Stdio { agent_key } => {
             let caller = search_gateway::access::authenticate(&gw, Some(&agent_key))
                 .context("kunci agen tidak valid atau sudah dicabut")?;
             gw.spawn_balance_loop();
+            gw.spawn_reload_loop();
             server::serve_stdio(gw, caller).await
         }
         Cmd::Status => {
@@ -198,7 +236,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Key(_) | Cmd::Limit(_) | Cmd::Log { .. } | Cmd::Usage => unreachable!(),
+        Cmd::Key(_) | Cmd::Limit(_) | Cmd::Log { .. } | Cmd::Usage | Cmd::Upstream(_) => unreachable!(),
     }
 }
 
@@ -226,6 +264,53 @@ fn key_cmd(store: &Store, cmd: &KeyCmd) -> Result<()> {
         KeyCmd::Tools { name, tools } => {
             store.set_agent_tools(name, parse_tools(tools))?;
             println!("Izin tool agen {name} diperbarui.");
+        }
+    }
+    Ok(())
+}
+
+fn upstream_cmd(store: &Store, cmd: &UpstreamCmd) -> Result<()> {
+    match cmd {
+        UpstreamCmd::List => {
+            for (i, k) in store.list_upstream_keys()?.iter().enumerate() {
+                let state = if k.enabled { "aktif" } else { "nonaktif" };
+                let src = match (&k.source[..], &k.env_var) {
+                    ("env", Some(v)) => format!("config ({v})"),
+                    _ => "manual".to_string(),
+                };
+                let hint = if k.hint.is_empty() { "(env kosong)".to_string() } else { k.hint.clone() };
+                println!("{:>2}. {:<14} {:<9} {:<10} {src}", i + 1, k.name, state, hint);
+            }
+        }
+        UpstreamCmd::Add { name, posisi } => {
+            use std::io::{BufRead, IsTerminal, Write};
+            if std::io::stdin().is_terminal() {
+                eprint!("Tempel kunci TinyFish untuk {name}, lalu Enter: ");
+                std::io::stderr().flush()?;
+            }
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            store.add_manual_key(name, line.trim())?;
+            if let Some(p) = posisi {
+                store.move_upstream_key(name, *p)?;
+            }
+            println!("Kunci {name} ditambahkan. Server yang sedang jalan memakainya dalam 15 detik.");
+        }
+        UpstreamCmd::Rm { name } => {
+            store.remove_upstream_key(name)?;
+            println!("Kunci {name} dihapus.");
+        }
+        UpstreamCmd::Enable { name } => {
+            store.set_upstream_enabled(name, true)?;
+            println!("Kunci {name} aktif.");
+        }
+        UpstreamCmd::Disable { name } => {
+            store.set_upstream_enabled(name, false)?;
+            println!("Kunci {name} nonaktif.");
+        }
+        UpstreamCmd::Move { name, posisi } => {
+            store.move_upstream_key(name, *posisi)?;
+            println!("Kunci {name} dipindah ke posisi {posisi}.");
         }
     }
     Ok(())

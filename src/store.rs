@@ -14,7 +14,18 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path).with_context(|| format!("tidak bisa membuka {}", path.display()))?;
-        Self::init(conn)
+        let store = Self::init(conn)?;
+        // Basis data bisa berisi kunci TinyFish manual: hanya pemilik file yang boleh membaca.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [path.to_path_buf(), path.with_extension("db-wal"), path.with_extension("db-shm")] {
+                if p.exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        Ok(store)
     }
 
     pub fn in_memory() -> Result<Store> {
@@ -67,6 +78,8 @@ impl Store {
         add_column(&conn, "calls", "cost_usd", "REAL NOT NULL DEFAULT 0")?;
         add_column(&conn, "calls", "cost_final", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&conn, "limits", "max_usd", "REAL")?;
+        // Tahap 5: kunci TinyFish manual dan urutan fallback.
+        Store::init_upstream_keys(&conn)?;
         Ok(Store { conn: Mutex::new(conn) })
     }
 

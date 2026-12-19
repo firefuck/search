@@ -59,7 +59,17 @@ Dashboard: `https://tinyfish.domain-bos.com/dashboard`. Kalau ingin lapisan kedu
 pasang Cloudflare Access untuk path `/dashboard*` saja, karena agen tidak bisa
 melewati halaman masuk Access di `/mcp`.
 
-## 4. Kunci agen
+## 4. Kunci TinyFish tambahan
+
+```bash
+sudo -u search-gateway ./search-gateway upstream add akun4   # tempel kuncinya
+sudo -u search-gateway ./search-gateway upstream list
+```
+
+Atau lewat bagian Akun TinyFish di dashboard. Kunci manual tersimpan di
+`gateway.db`, jadi cadangkan dan jaga file itu seperti `.env`.
+
+## 5. Kunci agen
 
 ```bash
 cd /opt/search-gateway

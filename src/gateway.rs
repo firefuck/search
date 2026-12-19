@@ -17,6 +17,9 @@ use crate::upstream::{UpstreamClient, UpstreamError};
 pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub struct Gateway {
+    http: reqwest::Client,
+    /// Nilai kunci dari lingkungan, per nama kunci di config. Tidak disimpan di basis data.
+    env_secrets: std::collections::HashMap<String, String>,
     pub cfg: Config,
     pub pool: KeyPool,
     pub pricing: crate::pricing::Pricing,
@@ -44,29 +47,107 @@ impl Gateway {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .expect("klien HTTP");
-        let clients = keys
-            .into_iter()
-            .map(|(name, key)| Arc::new(UpstreamClient::new(name, key, cfg.upstream.url.clone(), http.clone())))
+        let env_secrets: std::collections::HashMap<String, String> = keys.into_iter().collect();
+        let listed: Vec<(String, String, Option<String>)> = cfg
+            .upstream
+            .keys
+            .iter()
+            .map(|k| (k.name.clone(), k.env.clone(), env_secrets.get(&k.name).cloned()))
             .collect();
+        if let Err(e) = store.sync_env_keys(&listed) {
+            tracing::error!("gagal menyamakan kunci config dengan basis data: {e}");
+        }
         let pool = KeyPool::new(
-            clients,
+            Vec::new(),
             Duration::from_secs(cfg.fallback.cooldown_secs),
             cfg.fallback.min_balance_usd,
             cfg.fallback.paid_groups.clone(),
         );
-        Self::with_pool(cfg, pool, store)
+        let pricing = crate::pricing::Pricing::new(&cfg.harga);
+        let gw = Gateway { http, env_secrets, cfg, pool, pricing, store, tools_cache: Mutex::new(None) };
+        gw.reload_keys_now();
+        gw
     }
 
+    /// Gateway dengan kumpulan kunci yang sudah jadi (untuk tes). Tidak membaca daftar
+    /// kunci dari basis data.
     pub fn with_pool(cfg: Config, pool: KeyPool, store: Arc<Store>) -> Self {
         let pricing = crate::pricing::Pricing::new(&cfg.harga);
-        Gateway { cfg, pool, pricing, store, tools_cache: Mutex::new(None) }
+        Gateway {
+            http: reqwest::Client::new(),
+            env_secrets: Default::default(),
+            cfg,
+            pool,
+            pricing,
+            store,
+            tools_cache: Mutex::new(None),
+        }
+    }
+
+    /// Bangun ulang daftar kunci aktif dari basis data, dalam urutan fallback. Klien
+    /// yang kuncinya tidak berubah dipakai lagi, supaya sesi MCP-nya tetap.
+    /// Mengembalikan true kalau nama atau urutan kunci berubah.
+    fn reload_keys_now(&self) -> bool {
+        let rows = match self.store.list_upstream_keys() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("gagal membaca daftar kunci TinyFish: {e}");
+                return false;
+            }
+        };
+        let current = self.pool.clients();
+        let mut next = Vec::new();
+        for row in rows.into_iter().filter(|r| r.enabled) {
+            let secret = match row.source.as_str() {
+                "manual" => row.secret.clone(),
+                _ => self.env_secrets.get(&row.name).cloned(),
+            };
+            let Some(secret) = secret else { continue };
+            let client = current
+                .iter()
+                .find(|c| c.name == row.name && c.has_key(&secret))
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(UpstreamClient::new(row.name.clone(), secret, self.cfg.upstream.url.clone(), self.http.clone()))
+                });
+            next.push(client);
+        }
+        let changed = current.iter().map(|c| &c.name).ne(next.iter().map(|c| &c.name));
+        self.pool.set_clients(next);
+        changed
+    }
+
+    /// Muat ulang kunci setelah ditambah, diurutkan, dimatikan atau dihapus.
+    pub async fn reload_keys(&self) {
+        if self.reload_keys_now() {
+            // Parameter `akun` di daftar tool menyebut nama kunci; ambil ulang.
+            *self.tools_cache.lock().await = None;
+            tracing::info!(
+                kunci = %self.pool.clients().iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "),
+                "urutan kunci TinyFish diperbarui"
+            );
+        }
+    }
+
+    /// Muat ulang kunci berkala, supaya perubahan lewat perintah `upstream` ikut terbaca
+    /// oleh server yang sedang jalan.
+    pub fn spawn_reload_loop(self: &Arc<Self>) {
+        let gw = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                gw.reload_keys().await;
+            }
+        });
     }
 
     /// Baca saldo semua kunci sekarang.
     pub async fn refresh_balances(&self) {
-        for c in &self.pool.clients {
-            if let Some(b) = c.wallet_balance(&self.cfg.upstream.wallet_url).await {
-                self.pool.set_balance(&c.name, b);
+        let clients = self.pool.clients();
+        let reads = clients.iter().map(|c| async move { (c.name.clone(), c.wallet_balance(&self.cfg.upstream.wallet_url).await) });
+        for (name, balance) in futures::future::join_all(reads).await {
+            if let Some(b) = balance {
+                self.pool.set_balance(&name, b);
             }
         }
     }
@@ -125,7 +206,7 @@ impl Gateway {
     }
 
     fn shape_tools(&self, raw: Vec<Value>) -> Vec<Value> {
-        let accounts: Vec<String> = self.pool.clients.iter().map(|c| c.name.clone()).collect();
+        let accounts: Vec<String> = self.pool.clients().iter().map(|c| c.name.clone()).collect();
         raw.into_iter()
             .filter(|t| {
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("");
@@ -163,6 +244,12 @@ impl Gateway {
         for id in &ids {
             match self.store.owner_of(id) {
                 Ok(Some(owner)) if self.pool.get(&owner).is_some() => by_owner.entry(owner).or_default().push(id.clone()),
+                Ok(Some(owner)) => {
+                    return local_error(format!(
+                        "`{id}` dibuat lewat kunci TinyFish `{owner}`, yang sekarang nonaktif atau sudah dihapus. \
+                         Aktifkan kunci itu dulu untuk mengaksesnya."
+                    ))
+                }
                 _ => unknown.push(id.clone()),
             }
         }
@@ -228,7 +315,7 @@ impl Gateway {
     /// sampai ada yang mengenalinya, lalu catat pemiliknya.
     async fn call_lookup(&self, name: &str, args: Map<String, Value>, ids: &[String]) -> CallOutcome {
         let mut last = None;
-        for client in self.pool.clients.clone() {
+        for client in self.pool.clients() {
             let attempt = self.call_once(&client, name, &args).await;
             let not_found = match &attempt {
                 Ok(r) => is_error(r) && looks_not_found(r),
@@ -274,8 +361,9 @@ impl Gateway {
         let mut groups = by_owner;
         if !unknown.is_empty() {
             // ID tak dikenal ikut ke kunci utama; kalau salah, TinyFish menjawab not found.
-            let first = self.pool.clients[0].name.clone();
-            groups.entry(first).or_default().extend(unknown);
+            if let Some(first) = self.pool.clients().first() {
+                groups.entry(first.name.clone()).or_default().extend(unknown);
+            }
         }
         let calls = groups.into_iter().map(|(owner, ids)| {
             let mut a = args.clone();
@@ -297,7 +385,7 @@ impl Gateway {
                 Some(_) => self.call_pinned(&account, name, args, &[]).await,
                 None => local_error(format!(
                     "Akun `{account}` tidak dikenal. Pilihan: {}.",
-                    self.pool.clients.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+                    self.pool.clients().iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")
                 )),
             };
         }
@@ -306,7 +394,8 @@ impl Gateway {
                 "Halaman lanjutan berlaku untuk satu akun saja; isi juga parameter `{ACCOUNT_ARG}`."
             ));
         }
-        let calls = self.pool.clients.iter().map(|c| {
+        let clients = self.pool.clients();
+        let calls = clients.iter().map(|c| {
             let a = args.clone();
             let owner = c.name.clone();
             async move {

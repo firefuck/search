@@ -180,9 +180,6 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.upstream.keys.is_empty() {
-            bail!("config: [[upstream.keys]] kosong, minimal satu kunci TinyFish");
-        }
         let mut seen = std::collections::HashSet::new();
         for k in &self.upstream.keys {
             if k.name.trim().is_empty() {
@@ -196,8 +193,9 @@ impl Config {
     }
 
     /// Ambil nilai kunci asli dari lingkungan. Kunci yang variabelnya kosong dilewati
-    /// dengan peringatan, supaya gateway tetap jalan dengan kunci yang ada.
-    pub fn resolve_keys(&self) -> Result<Vec<(String, String)>> {
+    /// dengan peringatan, supaya gateway tetap jalan dengan kunci yang ada (termasuk
+    /// kunci yang ditambahkan manual lewat dashboard).
+    pub fn resolve_keys(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for k in &self.upstream.keys {
             match std::env::var(&k.env) {
@@ -205,10 +203,7 @@ impl Config {
                 _ => tracing::warn!(kunci = %k.name, env = %k.env, "variabel kunci kosong, dilewati"),
             }
         }
-        if out.is_empty() {
-            bail!("tidak ada kunci TinyFish yang terisi di lingkungan (.env)");
-        }
-        Ok(out)
+        out
     }
 }
 
@@ -249,7 +244,8 @@ mod tests {
     }
 
     #[test]
-    fn tanpa_kunci_ditolak() {
-        assert!(Config::parse("").is_err());
+    fn tanpa_kunci_di_config_boleh() {
+        // Kunci bisa ditambahkan manual lewat dashboard atau perintah upstream add.
+        assert!(Config::parse("").unwrap().upstream.keys.is_empty());
     }
 }

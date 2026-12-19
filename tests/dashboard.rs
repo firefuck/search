@@ -135,3 +135,40 @@ async fn keluar_menghapus_sesi() {
     let page = client().get(format!("{base}/dashboard")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("name=\"token\""));
 }
+
+#[tokio::test]
+async fn kelola_kunci_tinyfish_dari_dashboard() {
+    let m = Mock::start().await;
+    let (base, gw) = start(&m, Some(ADMIN)).await;
+    let cookie = login(&base).await;
+    let post = |path: &'static str, form: Vec<(&'static str, &'static str)>| {
+        let base = base.clone();
+        let cookie = cookie.clone();
+        async move {
+            client().post(format!("{base}{path}")).header("cookie", cookie).form(&form).send().await.unwrap()
+        }
+    };
+    let r = post("/dashboard/akun/tambah", vec![("nama", "akun4"), ("kunci", "sk-mock-akun4"), ("posisi", "")]).await;
+    assert_eq!(r.status(), 303);
+    let names = |gw: &search_gateway::gateway::Gateway| gw.pool.clients().iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&gw), ["utama", "cadangan1", "cadangan2", "akun4"]);
+
+    post("/dashboard/akun/geser", vec![("nama", "akun4"), ("arah", "naik")]).await;
+    assert_eq!(names(&gw), ["utama", "cadangan1", "akun4", "cadangan2"]);
+    post("/dashboard/akun/aktif", vec![("nama", "utama"), ("aktif", "0")]).await;
+    assert_eq!(names(&gw), ["cadangan1", "akun4", "cadangan2"]);
+
+    let page = client().get(format!("{base}/dashboard")).header("cookie", &cookie).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("4 kunci, 3 aktif"));
+    assert!(page.contains("…kun4") && !page.contains("sk-mock-akun4"), "kunci utuh tidak boleh tampil");
+    assert!(page.contains("type=\"password\" name=\"kunci\""));
+
+    // Kunci dari config tidak bisa dihapus dari dashboard, kunci manual bisa.
+    post("/dashboard/akun/hapus", vec![("nama", "cadangan2")]).await;
+    assert_eq!(gw.store.list_upstream_keys().unwrap().len(), 4);
+    post("/dashboard/akun/hapus", vec![("nama", "akun4")]).await;
+    assert_eq!(names(&gw), ["cadangan1", "cadangan2"]);
+
+    let r = post("/dashboard/akun/tambah", vec![("nama", "x"), ("kunci", "pendek"), ("posisi", "")]).await;
+    assert!(r.headers()["location"].to_str().unwrap().contains("Gagal"));
+}
