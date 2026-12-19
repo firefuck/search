@@ -245,7 +245,9 @@ fn run_tool(s: &mut MockState, key: &str, tool: &str, args: &Value) -> Value {
         }
         "get_run" | "cancel_run" | "get_monitor" => {
             let id = args.get("run_id").or_else(|| args.get("monitor_id")).and_then(Value::as_str).unwrap_or("");
-            if owns(s, id) {
+            if owns(s, id) && tool == "get_run" {
+                tool_text(json!({"run_id": id, "status": "COMPLETED", "num_of_steps": 10}))
+            } else if owns(s, id) {
                 tool_text(json!({"id": id, "status": "COMPLETED"}))
             } else {
                 tool_err("NOT_FOUND")

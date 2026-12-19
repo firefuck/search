@@ -19,6 +19,7 @@ pub const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-0
 pub struct Gateway {
     pub cfg: Config,
     pub pool: KeyPool,
+    pub pricing: crate::pricing::Pricing,
     pub store: Arc<Store>,
     tools_cache: Mutex<Option<(Instant, Vec<Value>)>>,
 }
@@ -57,7 +58,8 @@ impl Gateway {
     }
 
     pub fn with_pool(cfg: Config, pool: KeyPool, store: Arc<Store>) -> Self {
-        Gateway { cfg, pool, store, tools_cache: Mutex::new(None) }
+        let pricing = crate::pricing::Pricing::new(&cfg.harga);
+        Gateway { cfg, pool, pricing, store, tools_cache: Mutex::new(None) }
     }
 
     /// Baca saldo semua kunci sekarang.

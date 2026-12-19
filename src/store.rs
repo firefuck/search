@@ -60,8 +60,13 @@ impl Store {
                  note TEXT,
                  resource_id TEXT
              );
-             CREATE INDEX IF NOT EXISTS calls_agent_ts ON calls (agent, ts);",
+             CREATE INDEX IF NOT EXISTS calls_agent_ts ON calls (agent, ts);
+             CREATE INDEX IF NOT EXISTS calls_resource ON calls (resource_id);",
         )?;
+        // Tahap 3: kolom biaya. Ditambahkan ke basis data lama kalau belum ada.
+        add_column(&conn, "calls", "cost_usd", "REAL NOT NULL DEFAULT 0")?;
+        add_column(&conn, "calls", "cost_final", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "limits", "max_usd", "REAL")?;
         Ok(Store { conn: Mutex::new(conn) })
     }
 
@@ -86,6 +91,19 @@ impl Store {
     }
 }
 
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists = conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|c| c == column);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -93,6 +111,23 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basis_data_tahap_2_dimigrasi() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE calls (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, agent TEXT NOT NULL, tool TEXT NOT NULL,
+                 grp TEXT NOT NULL, upstream_key TEXT, status TEXT NOT NULL, duration_ms INTEGER, note TEXT, resource_id TEXT);
+             CREATE TABLE limits (id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, scope TEXT NOT NULL,
+                 window TEXT NOT NULL, max_requests INTEGER, UNIQUE (agent_id, scope, window));
+             INSERT INTO calls (ts, agent, tool, grp, status) VALUES (1, 'a', 'search', 'search', 'ok');",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        let cost: f64 = s.conn().query_row("SELECT cost_usd FROM calls", [], |r| r.get(0)).unwrap();
+        assert_eq!(cost, 0.0);
+        s.conn().query_row("SELECT max_usd FROM limits", [], |_| Ok(())).ok();
+    }
 
     #[test]
     fn pemilik_pertama_tetap() {

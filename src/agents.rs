@@ -71,6 +71,7 @@ pub struct Limit {
     pub scope: String,
     pub window: Window,
     pub max_requests: Option<i64>,
+    pub max_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +84,8 @@ pub struct CallRow {
     pub status: String,
     pub duration_ms: Option<i64>,
     pub note: Option<String>,
+    pub cost_usd: f64,
+    pub cost_final: bool,
 }
 
 pub fn hash_key(key: &str) -> String {
@@ -209,21 +212,42 @@ impl Store {
 
     /// Pasang atau ganti limit request. `max_requests = None` menghapus limit request.
     pub fn set_request_limit(&self, agent: &str, scope: &str, window: Window, max_requests: Option<i64>) -> Result<()> {
+        self.set_limit_column(agent, scope, window, "max_requests", max_requests.map(rusqlite::types::Value::Integer))
+    }
+
+    /// Pasang atau ganti limit biaya (USD). `None` menghapus limit biaya.
+    pub fn set_usd_limit(&self, agent: &str, scope: &str, window: Window, max_usd: Option<f64>) -> Result<()> {
+        self.set_limit_column(agent, scope, window, "max_usd", max_usd.map(rusqlite::types::Value::Real))
+    }
+
+    fn set_limit_column(
+        &self,
+        agent: &str,
+        scope: &str,
+        window: Window,
+        column: &str,
+        value: Option<rusqlite::types::Value>,
+    ) -> Result<()> {
+        if !valid_scope(scope) {
+            bail!("lingkup '{scope}' tidak valid; pakai *, group:<layanan>, atau nama tool");
+        }
         let a = self.agent_by_name(agent)?.ok_or_else(|| anyhow!("agen '{agent}' tidak ada"))?;
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO limits (agent_id, scope, window, max_requests) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (agent_id, scope, window) DO UPDATE SET max_requests = excluded.max_requests",
-            params![a.id, scope, window.as_str(), max_requests],
+            &format!(
+                "INSERT INTO limits (agent_id, scope, window, {column}) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (agent_id, scope, window) DO UPDATE SET {column} = excluded.{column}"
+            ),
+            params![a.id, scope, window.as_str(), value],
         )?;
-        conn.execute("DELETE FROM limits WHERE max_requests IS NULL AND agent_id = ?1", [a.id])?;
+        conn.execute("DELETE FROM limits WHERE max_requests IS NULL AND max_usd IS NULL AND agent_id = ?1", [a.id])?;
         Ok(())
     }
 
     pub fn list_limits(&self, agent: Option<&str>) -> Result<Vec<Limit>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT l.id, a.name, l.scope, l.window, l.max_requests FROM limits l JOIN agent_keys a ON a.id = l.agent_id
+            "SELECT l.id, a.name, l.scope, l.window, l.max_requests, l.max_usd FROM limits l JOIN agent_keys a ON a.id = l.agent_id
              WHERE (?1 IS NULL OR a.name = ?1) ORDER BY a.name, l.scope, l.window",
         )?;
         let rows = st
@@ -235,57 +259,127 @@ impl Store {
                     scope: r.get(2)?,
                     window: Window::parse(&w).unwrap_or(Window::Day),
                     max_requests: r.get(4)?,
+                    max_usd: r.get(5)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// Periksa limit request lalu, kalau lolos, catat panggilan sebagai "berjalan".
-    /// Pemeriksaan dan pencatatan terjadi dalam satu kunci basis data, jadi dua
-    /// panggilan serentak tidak bisa sama-sama lolos melewati batas.
-    pub fn admit(&self, agent: &Agent, tool: &str) -> Result<Admission> {
+    /// Periksa limit request dan biaya lalu, kalau lolos, catat panggilan sebagai
+    /// "berjalan" dengan perkiraan biayanya. Pemeriksaan dan pencatatan terjadi dalam
+    /// satu kunci basis data, jadi dua panggilan serentak tidak bisa sama-sama lolos
+    /// melewati batas.
+    pub fn admit(&self, agent: &Agent, tool: &str, estimate_usd: f64) -> Result<Admission> {
         let conn = self.conn();
         let t = now();
-        let limits: Vec<(String, String, Option<i64>)> = {
-            let mut st = conn.prepare("SELECT scope, window, max_requests FROM limits WHERE agent_id = ?1")?;
-            let rows = st.query_map([agent.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let limits: Vec<(String, String, Option<i64>, Option<f64>)> = {
+            let mut st = conn.prepare("SELECT scope, window, max_requests, max_usd FROM limits WHERE agent_id = ?1")?;
+            let rows = st.query_map([agent.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (scope, window, max) in limits {
-            let Some(max) = max else { continue };
+        let mut rejection = None;
+        for (scope, window, max_req, max_usd) in limits {
             if !scope_matches(&scope, tool) {
                 continue;
             }
             let window = Window::parse(&window)?;
             let since = t - window.secs();
-            let (count, oldest): (i64, Option<i64>) = conn.query_row(
+            let (count, oldest, spent): (i64, Option<i64>, f64) = conn.query_row(
                 &format!(
-                    "SELECT COUNT(*), MIN(ts) FROM calls WHERE agent = ?1 AND ts > ?2 AND status != 'ditolak' AND {}",
+                    "SELECT COUNT(*), MIN(ts), COALESCE(SUM(cost_usd), 0) FROM calls
+                     WHERE agent = ?1 AND ts > ?2 AND status != 'ditolak' AND {}",
                     scope_sql(&scope)
                 ),
                 params![agent.name, since, scope_arg(&scope)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            if count >= max {
-                let retry = oldest.map(|o| (o + window.secs() - t).max(1)).unwrap_or(window.secs());
-                let reason = format!(
-                    "Limit tercapai: {max} request per {} untuk {} (agen {}). Coba lagi dalam {}.",
-                    window.as_str(),
-                    describe_scope(&scope),
-                    agent.name,
-                    human_secs(retry)
-                );
-                drop(conn);
-                self.log_rejected(&agent.name, tool, &reason)?;
-                return Ok(Admission::Rejected(reason));
+            let retry = oldest.map(|o| (o + window.secs() - t).max(1)).unwrap_or(window.secs());
+            if let Some(max) = max_req {
+                if count >= max {
+                    rejection = Some(format!(
+                        "Limit tercapai: {max} request per {} untuk {} (agen {}). Coba lagi dalam {}.",
+                        window.as_str(),
+                        describe_scope(&scope),
+                        agent.name,
+                        human_secs(retry)
+                    ));
+                    break;
+                }
+            }
+            // Limit biaya hanya menahan panggilan yang memang berbayar, supaya agen tetap
+            // bisa mengecek run yang sudah berjalan walau anggarannya habis.
+            if let Some(max) = max_usd {
+                if estimate_usd > 0.0 && spent + estimate_usd > max + 1e-9 {
+                    rejection = Some(format!(
+                        "Limit biaya tercapai: ${max:.2} per {} untuk {} (agen {}). Terpakai sekitar ${spent:.2}, \
+                         perkiraan panggilan ini ${estimate_usd:.2}.",
+                        window.as_str(),
+                        describe_scope(&scope),
+                        agent.name
+                    ));
+                    break;
+                }
             }
         }
+        if let Some(reason) = rejection {
+            drop(conn);
+            self.log_rejected(&agent.name, tool, &reason)?;
+            return Ok(Admission::Rejected(reason));
+        }
         conn.execute(
-            "INSERT INTO calls (ts, agent, tool, grp, status) VALUES (?1, ?2, ?3, ?4, 'berjalan')",
-            params![t, agent.name, tool, crate::tools::group(tool)],
+            "INSERT INTO calls (ts, agent, tool, grp, status, cost_usd) VALUES (?1, ?2, ?3, ?4, 'berjalan', ?5)",
+            params![t, agent.name, tool, crate::tools::group(tool), estimate_usd],
         )?;
         Ok(Admission::Admitted(conn.last_insert_rowid()))
+    }
+
+    /// Perkiraan biaya agen di jendela waktu.
+    pub fn spend(&self, agent: &str, scope: &str, window: Window) -> Result<f64> {
+        let since = now() - window.secs();
+        Ok(self.conn().query_row(
+            &format!(
+                "SELECT COALESCE(SUM(cost_usd), 0) FROM calls WHERE agent = ?1 AND ts > ?2 AND status != 'ditolak' AND {}",
+                scope_sql(scope)
+            ),
+            params![agent, since, scope_arg(scope)],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Ganti perkiraan biaya dengan biaya sebenarnya di baris panggilan yang membuat
+    /// sumber daya ini (run, sesi browser, dataset).
+    pub fn apply_actual(
+        &self,
+        pricing: &crate::pricing::Pricing,
+        resource_id: &str,
+        actual: &crate::pricing::Actual,
+        is_final: bool,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        let rows: Vec<(i64, String, bool)> = {
+            let mut st = conn.prepare("SELECT id, tool, cost_final FROM calls WHERE resource_id = ?1 AND status = 'ok' ORDER BY id")?;
+            let rows = st.query_map([resource_id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        // Baris pembuat = baris pertama yang tool-nya berharga variabel untuk jenis angka ini.
+        let creator = rows.into_iter().find(|(_, tool, _)| {
+            pricing.price_for(tool, None).is_some_and(|p| match actual {
+                crate::pricing::Actual::Steps(_) => p.per_step > 0.0,
+                crate::pricing::Actual::Minutes(_) => p.per_minute > 0.0,
+                crate::pricing::Actual::Rows(_) => p.per_row > 0.0,
+            })
+        });
+        let Some((id, tool, already_final)) = creator else { return Ok(false) };
+        if already_final {
+            return Ok(false);
+        }
+        let Some(cost) = pricing.actual(&tool, None, actual) else { return Ok(false) };
+        conn.execute(
+            "UPDATE calls SET cost_usd = ?1, cost_final = ?2 WHERE id = ?3",
+            params![cost, is_final as i64, id],
+        )?;
+        Ok(true)
     }
 
     pub fn log_rejected(&self, agent: &str, tool: &str, reason: &str) -> Result<()> {
@@ -315,7 +409,7 @@ impl Store {
     pub fn recent_calls(&self, agent: Option<&str>, limit: i64) -> Result<Vec<CallRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT id, ts, agent, tool, upstream_key, status, duration_ms, note FROM calls
+            "SELECT id, ts, agent, tool, upstream_key, status, duration_ms, note, cost_usd, cost_final FROM calls
              WHERE (?1 IS NULL OR agent = ?1) ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = st
@@ -329,6 +423,8 @@ impl Store {
                     status: r.get(5)?,
                     duration_ms: r.get(6)?,
                     note: r.get(7)?,
+                    cost_usd: r.get(8)?,
+                    cost_final: r.get::<_, i64>(9)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -395,6 +491,12 @@ pub fn human_secs(s: i64) -> String {
     }
 }
 
+fn valid_scope(scope: &str) -> bool {
+    scope == "*"
+        || scope.strip_prefix("group:").is_some_and(|g| !g.is_empty())
+        || (!scope.is_empty() && scope.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// Apakah agen boleh memakai tool ini menurut daftar izinnya.
 pub fn tool_allowed(agent: &Agent, tool: &str) -> bool {
     match &agent.allowed_tools {
@@ -449,16 +551,16 @@ mod tests {
         let a = s.agent_by_name("a").unwrap().unwrap();
         s.set_request_limit("a", "search", Window::Day, Some(2)).unwrap();
         s.set_request_limit("a", "*", Window::Minute, Some(4)).unwrap();
-        assert!(matches!(s.admit(&a, "search").unwrap(), Admission::Admitted(_)));
-        assert!(matches!(s.admit(&a, "search").unwrap(), Admission::Admitted(_)));
-        match s.admit(&a, "search").unwrap() {
+        assert!(matches!(s.admit(&a, "search", 0.0).unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "search", 0.0).unwrap(), Admission::Admitted(_)));
+        match s.admit(&a, "search", 0.0).unwrap() {
             Admission::Rejected(r) => assert!(r.contains("2 request per hari untuk tool search"), "{r}"),
             _ => panic!("harus ditolak"),
         }
         // Penolakan tidak ikut dihitung.
-        assert!(matches!(s.admit(&a, "fetch_content").unwrap(), Admission::Admitted(_)));
-        assert!(matches!(s.admit(&a, "get_run").unwrap(), Admission::Admitted(_)));
-        assert!(matches!(s.admit(&a, "get_run").unwrap(), Admission::Rejected(_)));
+        assert!(matches!(s.admit(&a, "fetch_content", 0.0).unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "get_run", 0.0).unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "get_run", 0.0).unwrap(), Admission::Rejected(_)));
         assert_eq!(s.count_calls("a", "*", Window::Day).unwrap(), 4);
     }
 
@@ -468,12 +570,12 @@ mod tests {
         s.create_agent("a", None).unwrap();
         let a = s.agent_by_name("a").unwrap().unwrap();
         s.set_request_limit("a", "group:research", Window::Day, Some(1)).unwrap();
-        assert!(matches!(s.admit(&a, "run_deep_research_async").unwrap(), Admission::Admitted(_)));
-        assert!(matches!(s.admit(&a, "get_deep_research").unwrap(), Admission::Rejected(_)));
-        assert!(matches!(s.admit(&a, "search").unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "run_deep_research_async", 0.0).unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "get_deep_research", 0.0).unwrap(), Admission::Rejected(_)));
+        assert!(matches!(s.admit(&a, "search", 0.0).unwrap(), Admission::Admitted(_)));
         s.set_request_limit("a", "group:research", Window::Day, None).unwrap();
         assert!(s.list_limits(Some("a")).unwrap().is_empty());
-        assert!(matches!(s.admit(&a, "get_deep_research").unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "get_deep_research", 0.0).unwrap(), Admission::Admitted(_)));
     }
 
     #[test]
@@ -485,7 +587,60 @@ mod tests {
         s.conn()
             .execute("INSERT INTO calls (ts, agent, tool, grp, status) VALUES (?1, 'a', 'search', 'search', 'ok')", [now() - 61])
             .unwrap();
-        assert!(matches!(s.admit(&a, "search").unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "search", 0.0).unwrap(), Admission::Admitted(_)));
+    }
+
+    #[test]
+    fn limit_biaya_menahan_perkiraan() {
+        let s = Store::in_memory().unwrap();
+        s.create_agent("a", None).unwrap();
+        let a = s.agent_by_name("a").unwrap().unwrap();
+        s.set_usd_limit("a", "*", Window::Day, Some(1.0)).unwrap();
+        assert!(matches!(s.admit(&a, "run_web_automation_async", 0.4).unwrap(), Admission::Admitted(_)));
+        assert!(matches!(s.admit(&a, "run_web_automation_async", 0.4).unwrap(), Admission::Admitted(_)));
+        match s.admit(&a, "run_web_automation_async", 0.4).unwrap() {
+            Admission::Rejected(r) => assert!(r.contains("Limit biaya tercapai: $1.00 per hari") && r.contains("$0.80"), "{r}"),
+            _ => panic!("harus ditolak"),
+        }
+        // Panggilan gratis tetap boleh walau anggaran habis.
+        assert!(matches!(s.admit(&a, "get_run", 0.0).unwrap(), Admission::Admitted(_)));
+        assert!((s.spend("a", "*", Window::Day).unwrap() - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn limit_request_dan_biaya_di_baris_yang_sama() {
+        let s = Store::in_memory().unwrap();
+        s.create_agent("a", None).unwrap();
+        s.set_request_limit("a", "*", Window::Day, Some(10)).unwrap();
+        s.set_usd_limit("a", "*", Window::Day, Some(2.0)).unwrap();
+        let l = s.list_limits(Some("a")).unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].max_requests, l[0].max_usd), (Some(10), Some(2.0)));
+        s.set_request_limit("a", "*", Window::Day, None).unwrap();
+        assert_eq!(s.list_limits(Some("a")).unwrap()[0].max_usd, Some(2.0));
+        s.set_usd_limit("a", "*", Window::Day, None).unwrap();
+        assert!(s.list_limits(Some("a")).unwrap().is_empty());
+        assert!(s.set_usd_limit("a", "group:", Window::Day, Some(1.0)).is_err());
+    }
+
+    #[test]
+    fn koreksi_biaya_ke_baris_pembuat() {
+        use crate::pricing::{Actual, Pricing};
+        let p = Pricing::new(&Default::default());
+        let s = Store::in_memory().unwrap();
+        s.create_agent("a", None).unwrap();
+        let a = s.agent_by_name("a").unwrap().unwrap();
+        let Admission::Admitted(c1) = s.admit(&a, "run_web_automation_async", 0.4).unwrap() else { panic!() };
+        s.finish_call(c1, Some("utama"), true, 5, None, Some("run-1")).unwrap();
+        let Admission::Admitted(c2) = s.admit(&a, "get_run", 0.0).unwrap() else { panic!() };
+        s.finish_call(c2, Some("utama"), true, 5, None, Some("run-1")).unwrap();
+        assert!(s.apply_actual(&p, "run-1", &Actual::Steps(5.0), true).unwrap());
+        let log = s.recent_calls(Some("a"), 10).unwrap();
+        assert_eq!(log[1].cost_usd, 0.08);
+        assert!(log[1].cost_final);
+        assert_eq!(log[0].cost_usd, 0.0);
+        // Sudah final: angka berikutnya tidak mengubahnya lagi.
+        assert!(!s.apply_actual(&p, "run-1", &Actual::Steps(50.0), true).unwrap());
     }
 
     #[test]

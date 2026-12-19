@@ -47,7 +47,8 @@ pub async fn call(gw: &Arc<Gateway>, caller: &Caller, name: &str, args: Map<Stri
         let _ = gw.store.log_rejected(&agent.name, name, &reason);
         return local_error(reason).result;
     }
-    let call_id = match gw.store.admit(agent, name) {
+    let estimate = gw.pricing.estimate(name, &args);
+    let call_id = match gw.store.admit(agent, name, estimate) {
         Ok(Admission::Admitted(id)) => id,
         Ok(Admission::Rejected(reason)) => return local_error(reason).result,
         Err(e) => {
@@ -69,6 +70,14 @@ pub async fn call(gw: &Arc<Gateway>, caller: &Caller, name: &str, args: Map<Stri
         resource.as_deref(),
     ) {
         tracing::warn!("gagal mencatat log panggilan: {e}");
+    }
+    // Koreksi perkiraan biaya kalau hasil ini memuat angka pemakaian sebenarnya.
+    if ok {
+        for (id, actual, is_final) in crate::pricing::actuals_in_result(&out.result) {
+            if let Err(e) = gw.store.apply_actual(&gw.pricing, &id, &actual, is_final) {
+                tracing::warn!("gagal mengoreksi biaya {id}: {e}");
+            }
+        }
     }
     out.result
 }

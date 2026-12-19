@@ -19,6 +19,9 @@ pub struct Config {
     pub tools: Tools,
     #[serde(default)]
     pub storage: Storage,
+    /// Harga per tool/kelompok dalam USD, menimpa default di `pricing.rs`.
+    #[serde(default)]
+    pub harga: std::collections::BTreeMap<String, crate::pricing::Price>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

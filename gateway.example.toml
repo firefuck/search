@@ -39,3 +39,26 @@ cache_secs = 600
 
 [storage]
 path = "gateway.db"
+
+# Harga per tool atau kelompok layanan (USD), untuk limit biaya. Tanpa bagian ini,
+# gateway memakai harga TinyFish paket Hobby per 19 Desember 2026:
+#   search, fetch                gratis (dalam kuota harian Hobby)
+#   run_web_automation(_async)   $0.016 per step, ditahan 25 step di awal
+#   run_deep_research_async      $2 per brief, mode max $3
+#   create_monitor, run_monitor  $0.005 per cek
+#   create_dataset, populate     $0.10 per baris (target_rows, default 40)
+#   create_browser_session       $0.002 per menit, ditahan 15 menit di awal
+# Isi hanya yang ingin diubah. Contoh untuk paket Builder:
+#
+# [harga.search]
+# per_call = 0.005
+#
+# [harga.fetch]
+# per_call = 0.001
+#
+# [harga.run_web_automation_async]
+# per_step = 0.016
+# estimate_steps = 40
+#
+# [harga."run_deep_research_async:max"]
+# per_call = 3.0

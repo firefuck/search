@@ -50,8 +50,20 @@ C-lite, Hermes dan OpenClaw. Gateway tersambung ke MCP resmi TinyFish
 - **Limit request.** Per agen, per menit/jam/hari/bulan (jendela bergulir; bulan = 30
   hari), untuk semua tool, satu layanan, atau satu tool. Panggilan yang kena limit
   ditolak dengan pesan berapa lama lagi bisa dicoba, dan tidak sampai ke TinyFish.
+- **Limit biaya.** Per agen dan jendela waktu, dalam USD, untuk semua tool, satu layanan
+  atau satu tool. TinyFish tidak mengembalikan biaya per panggilan, jadi gateway memakai
+  tabel harga (default dari halaman pricing, bisa diubah di `[harga]`):
+  - Research, monitor dan dataset dihitung dari harga tetap per panggilan atau per baris.
+  - Agent dan browser ditahan dari perkiraan di awal (25 step, 15 menit), lalu dikoreksi
+    saat hasil `get_run` / `wait_for_run` memuat `num_of_steps`, atau daftar sesi browser
+    memuat `duration_ms`.
+  - Panggilan gratis (search dan fetch di Hobby, get_*, list_*) tidak pernah ditahan
+    limit biaya, jadi agen tetap bisa mengecek run walau anggarannya habis.
+
+  Angka ini perkiraan, bukan tagihan TinyFish. Cek monitor terjadwal yang berjalan
+  sendiri di TinyFish tidak lewat gateway, jadi tidak ikut terhitung.
 - **Log.** Setiap panggilan dicatat: waktu, agen, tool, kunci TinyFish yang menjawab,
-  status (`ok`, `error`, `ditolak`), durasi dan catatan error.
+  status (`ok`, `error`, `ditolak`), durasi, perkiraan biaya dan catatan error.
 
 Setiap hasil membawa `_meta["search-gateway/akun"]`, nama kunci yang menjawab.
 
@@ -72,7 +84,10 @@ search-gateway key create hermes --tools search,fetch_content,group:research
 search-gateway limit set clite --per hari --max 500 --tool search
 search-gateway limit set clite --per hari --max 5 --tool group:research
 search-gateway limit set hermes --per menit --max 30
+search-gateway limit set clite --per hari --usd 2
+search-gateway limit set hermes --per bulan --usd 10 --tool group:research
 search-gateway limit list
+search-gateway usage
 search-gateway log -n 50 --agent clite
 ```
 

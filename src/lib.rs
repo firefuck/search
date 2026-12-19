@@ -5,6 +5,7 @@ pub mod agents;
 pub mod config;
 pub mod gateway;
 pub mod pool;
+pub mod pricing;
 pub mod rpc;
 pub mod server;
 pub mod store;

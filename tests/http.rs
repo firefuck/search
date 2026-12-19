@@ -200,3 +200,29 @@ async fn log_mencatat_kunci_tinyfish_dan_status() {
     assert_eq!(log[0].status, "error");
     assert!(log[0].note.as_deref().unwrap().contains("INVALID_INPUT"));
 }
+
+#[tokio::test]
+async fn limit_biaya_dan_koreksi_dari_jumlah_step() {
+    let m = Mock::start().await;
+    let (url, key, gw) = start_with(&m).await;
+    gw.store.set_usd_limit("clite", "group:agent", Window::Day, Some(1.0)).unwrap();
+    let v: Value = post(&url, Some(&key), call(1, "run_web_automation_async", json!({"url": "u", "goal": "g"}))).await.json().await.unwrap();
+    let run_id: Value = serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let run_id = run_id["run_id"].as_str().unwrap().to_string();
+    // Perkiraan 25 step x $0,016 = $0,40 ditahan.
+    assert!((gw.store.spend("clite", "*", Window::Day).unwrap() - 0.40).abs() < 1e-9);
+    // get_run melaporkan 10 step: biaya run dikoreksi jadi $0,16.
+    post(&url, Some(&key), call(2, "get_run", json!({"run_id": run_id}))).await;
+    assert!((gw.store.spend("clite", "*", Window::Day).unwrap() - 0.16).abs() < 1e-9);
+    // Sisa anggaran $0,84 cukup untuk dua perkiraan $0,40, tidak untuk yang ketiga.
+    for i in 0..2 {
+        let v: Value = post(&url, Some(&key), call(10 + i, "run_web_automation_async", json!({"url": "u", "goal": "g"}))).await.json().await.unwrap();
+        assert!(v["result"].get("isError").is_none(), "{v}");
+    }
+    let v: Value = post(&url, Some(&key), call(20, "run_web_automation_async", json!({"url": "u", "goal": "g"}))).await.json().await.unwrap();
+    assert_eq!(v["result"]["isError"], true);
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("Limit biaya tercapai"));
+    // Search gratis tidak kena limit biaya.
+    let v: Value = post(&url, Some(&key), call(21, "search", json!({"query": "q"}))).await.json().await.unwrap();
+    assert!(v["result"].get("isError").is_none());
+}

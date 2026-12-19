@@ -45,6 +45,8 @@ enum Cmd {
     /// Kelola limit request agen.
     #[command(subcommand)]
     Limit(LimitCmd),
+    /// Ringkasan pemakaian tiap agen: request dan perkiraan biaya.
+    Usage,
     /// Tampilkan log panggilan terakhir.
     Log {
         #[arg(long)]
@@ -75,7 +77,8 @@ enum KeyCmd {
 
 #[derive(Subcommand)]
 enum LimitCmd {
-    /// Pasang limit request. Contoh: limit set clite --per hari --max 500 --tool search
+    /// Pasang limit. Contoh: limit set clite --per hari --max 500 --tool search
+    ///                       limit set clite --per hari --usd 2
     Set {
         agent: String,
         /// Jendela waktu bergulir: menit, jam, hari, bulan (30 hari).
@@ -83,12 +86,15 @@ enum LimitCmd {
         per: String,
         /// Jumlah request maksimal di jendela itu.
         #[arg(long)]
-        max: i64,
+        max: Option<i64>,
+        /// Perkiraan biaya maksimal (USD) di jendela itu.
+        #[arg(long)]
+        usd: Option<f64>,
         /// Nama tool, group:<layanan>, atau * untuk semua tool.
         #[arg(long, default_value = "*")]
         tool: String,
     },
-    /// Hapus limit request.
+    /// Hapus limit request dan biaya untuk lingkup dan jendela ini.
     Rm {
         agent: String,
         #[arg(long)]
@@ -136,16 +142,32 @@ async fn main() -> Result<()> {
     match &cli.cmd {
         Cmd::Key(cmd) => return key_cmd(&store, cmd),
         Cmd::Limit(cmd) => return limit_cmd(&store, cmd),
+        Cmd::Usage => {
+            println!("{:<12} {:>10} {:>10} {:>12} {:>12}", "agen", "req/hari", "req/bulan", "USD/hari", "USD/bulan");
+            for a in store.list_agents()? {
+                println!(
+                    "{:<12} {:>10} {:>10} {:>12.4} {:>12.4}",
+                    a.name,
+                    store.count_calls(&a.name, "*", Window::Day)?,
+                    store.count_calls(&a.name, "*", Window::Month)?,
+                    store.spend(&a.name, "*", Window::Day)?,
+                    store.spend(&a.name, "*", Window::Month)?
+                );
+            }
+            return Ok(());
+        }
         Cmd::Log { agent, jumlah } => {
             for c in store.recent_calls(agent.as_deref(), *jumlah)? {
                 println!(
-                    "{}  {:<10} {:<26} {:<10} {:<8} {:>6}ms  {}",
+                    "{}  {:<10} {:<26} {:<10} {:<8} {:>6}ms  ${:<8.4}{} {}",
                     fmt_time(c.ts),
                     c.agent,
                     c.tool,
                     c.upstream_key.unwrap_or_else(|| "-".into()),
                     c.status,
                     c.duration_ms.unwrap_or(0),
+                    c.cost_usd,
+                    if c.cost_final || c.cost_usd == 0.0 { " " } else { "~" },
                     c.note.unwrap_or_default()
                 );
             }
@@ -176,7 +198,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Key(_) | Cmd::Limit(_) | Cmd::Log { .. } => unreachable!(),
+        Cmd::Key(_) | Cmd::Limit(_) | Cmd::Log { .. } | Cmd::Usage => unreachable!(),
     }
 }
 
@@ -211,21 +233,34 @@ fn key_cmd(store: &Store, cmd: &KeyCmd) -> Result<()> {
 
 fn limit_cmd(store: &Store, cmd: &LimitCmd) -> Result<()> {
     match cmd {
-        LimitCmd::Set { agent, per, max, tool } => {
-            if *max < 0 {
-                bail!("--max tidak boleh negatif");
+        LimitCmd::Set { agent, per, max, usd, tool } => {
+            if max.is_none() && usd.is_none() {
+                bail!("isi --max (jumlah request) atau --usd (biaya)");
             }
-            store.set_request_limit(agent, tool, Window::parse(per)?, Some(*max))?;
-            println!("Limit {agent}: {max} request per {per} untuk {tool}.");
+            if max.is_some_and(|m| m < 0) || usd.is_some_and(|u| u < 0.0 || !u.is_finite()) {
+                bail!("limit tidak boleh negatif");
+            }
+            let window = Window::parse(per)?;
+            if let Some(m) = max {
+                store.set_request_limit(agent, tool, window, Some(*m))?;
+                println!("Limit {agent}: {m} request per {per} untuk {tool}.");
+            }
+            if let Some(u) = usd {
+                store.set_usd_limit(agent, tool, window, Some(*u))?;
+                println!("Limit {agent}: ${u:.2} per {per} untuk {tool}.");
+            }
         }
         LimitCmd::Rm { agent, per, tool } => {
-            store.set_request_limit(agent, tool, Window::parse(per)?, None)?;
+            let window = Window::parse(per)?;
+            store.set_request_limit(agent, tool, window, None)?;
+            store.set_usd_limit(agent, tool, window, None)?;
             println!("Limit {agent} per {per} untuk {tool} dihapus.");
         }
         LimitCmd::List { agent } => {
             for l in store.list_limits(agent.as_deref())? {
-                let max = l.max_requests.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
-                println!("{:<12} {:<24} per {:<6} {max} request", l.agent, l.scope, l.window.as_str());
+                let req = l.max_requests.map(|m| format!("{m} request")).unwrap_or_default();
+                let usd = l.max_usd.map(|u| format!("${u:.2}")).unwrap_or_default();
+                println!("{:<12} {:<24} per {:<6} {req:<14} {usd}", l.agent, l.scope, l.window.as_str());
             }
         }
     }
