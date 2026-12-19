@@ -9,7 +9,8 @@ use crate::gateway::Gateway;
 /// Siapa yang memanggil. Diisi oleh lapisan server dari kunci agen.
 #[derive(Debug, Clone, Default)]
 pub struct Caller {
-    pub agent: Option<String>,
+    /// `None` hanya di tes unit; server selalu mengisi agen dari kuncinya.
+    pub agent: Option<crate::agents::Agent>,
 }
 
 /// Jawab satu pesan. `None` untuk notifikasi dan jawaban (tanpa balasan).
@@ -28,7 +29,7 @@ pub async fn handle(gw: &Arc<Gateway>, caller: &Caller, msg: Value) -> Option<Va
         "initialize" => Ok(gw.initialize_result(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => match gw.list_tools().await {
-            Ok(tools) => Ok(json!({"tools": tools})),
+            Ok(tools) => Ok(json!({"tools": crate::access::visible_tools(caller, tools)})),
             Err(e) => Err((-32603, format!("gagal mengambil daftar tool TinyFish: {e}"))),
         },
         "tools/call" => {

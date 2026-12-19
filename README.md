@@ -41,6 +41,18 @@ C-lite, Hermes dan OpenClaw. Gateway tersambung ke MCP resmi TinyFish
 - **Blok tool.** `top_up_wallet` selalu diblok, jadi agen tidak bisa menambah saldo
   sendiri. Tool lain bisa ditambahkan di `[tools] blocked`.
 
+- **Kunci per agen.** Tiap agen (C-lite, Hermes, OpenClaw) punya kunci gateway sendiri
+  (`sgw_...`). Kunci TinyFish asli tidak pernah keluar dari gateway. Kunci agen disimpan
+  sebagai hash; nilai aslinya hanya tampil sekali saat dibuat.
+- **Izin tool per agen.** Daftar tool yang boleh dipakai: nama tool, `group:<layanan>`
+  (search, fetch, agent, research, monitor, dataset, browser, profile, wallet) atau `*`.
+  Agen hanya melihat tool yang boleh dipakainya di `tools/list`.
+- **Limit request.** Per agen, per menit/jam/hari/bulan (jendela bergulir; bulan = 30
+  hari), untuk semua tool, satu layanan, atau satu tool. Panggilan yang kena limit
+  ditolak dengan pesan berapa lama lagi bisa dicoba, dan tidak sampai ke TinyFish.
+- **Log.** Setiap panggilan dicatat: waktu, agen, tool, kunci TinyFish yang menjawab,
+  status (`ok`, `error`, `ditolak`), durasi dan catatan error.
+
 Setiap hasil membawa `_meta["search-gateway/akun"]`, nama kunci yang menjawab.
 
 ## Menjalankan
@@ -48,17 +60,33 @@ Setiap hasil membawa `_meta["search-gateway/akun"]`, nama kunci yang menjawab.
 ```bash
 cargo build --release
 cp gateway.example.toml gateway.toml
-cp .env.example .env        # isi TINYFISH_KEY_1..3 dan SEARCH_GATEWAY_TOKEN
+cp .env.example .env        # isi TINYFISH_KEY_1..3
 ./target/release/search-gateway status   # cek saldo tiap kunci
 ```
+
+Buat kunci untuk tiap agen dan pasang limitnya:
+
+```bash
+search-gateway key create clite
+search-gateway key create hermes --tools search,fetch_content,group:research
+search-gateway limit set clite --per hari --max 500 --tool search
+search-gateway limit set clite --per hari --max 5 --tool group:research
+search-gateway limit set hermes --per menit --max 30
+search-gateway limit list
+search-gateway log -n 50 --agent clite
+```
+
+Perintah lain: `key list`, `key revoke <agen>`, `key rotate <agen>`,
+`key tools <agen> <daftar|*>`, `limit rm <agen> --per <jendela> --tool <lingkup>`.
 
 Dua cara agen tersambung:
 
 - **HTTP**, satu gateway untuk banyak agen:
   `search-gateway serve` (default `127.0.0.1:8787`, endpoint `/mcp`). Agen mengirim
-  `Authorization: Bearer <SEARCH_GATEWAY_TOKEN>` atau `X-API-Key`. Untuk server Debian
+  kuncinya di `Authorization: Bearer sgw_...` atau `X-API-Key`. Untuk server Debian
   lewat Cloudflare Tunnel, arahkan tunnel ke `http://127.0.0.1:8787`.
-- **stdio**, gateway dijalankan oleh agen di mesin yang sama: `search-gateway stdio`.
+- **stdio**, gateway dijalankan oleh agen di mesin yang sama:
+  `search-gateway stdio --agent-key sgw_...` (atau variabel `SEARCH_GATEWAY_AGENT_KEY`).
 
 Opsi `--config` dan `--env-file` menunjuk file lain. Log ke stderr, atur dengan
 `SEARCH_GATEWAY_LOG=debug`.

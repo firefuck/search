@@ -30,7 +30,37 @@ impl Store {
                  upstream_key TEXT NOT NULL,
                  tool TEXT NOT NULL,
                  created_at INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS agent_keys (
+                 id INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 key_hash TEXT NOT NULL UNIQUE,
+                 prefix TEXT NOT NULL,
+                 allowed_tools TEXT,
+                 created_at INTEGER NOT NULL,
+                 revoked_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS limits (
+                 id INTEGER PRIMARY KEY,
+                 agent_id INTEGER NOT NULL REFERENCES agent_keys(id),
+                 scope TEXT NOT NULL,
+                 window TEXT NOT NULL,
+                 max_requests INTEGER,
+                 UNIQUE (agent_id, scope, window)
+             );
+             CREATE TABLE IF NOT EXISTS calls (
+                 id INTEGER PRIMARY KEY,
+                 ts INTEGER NOT NULL,
+                 agent TEXT NOT NULL,
+                 tool TEXT NOT NULL,
+                 grp TEXT NOT NULL,
+                 upstream_key TEXT,
+                 status TEXT NOT NULL,
+                 duration_ms INTEGER,
+                 note TEXT,
+                 resource_id TEXT
+             );
+             CREATE INDEX IF NOT EXISTS calls_agent_ts ON calls (agent, ts);",
         )?;
         Ok(Store { conn: Mutex::new(conn) })
     }
