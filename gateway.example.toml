@@ -1,0 +1,41 @@
+# Salin ke gateway.toml lalu sesuaikan. Kunci TinyFish asli ditulis di .env, bukan di sini.
+
+[upstream]
+url = "https://agent.tinyfish.ai/mcp"
+wallet_url = "https://agent.tinyfish.ai/v1/wallet"
+# Otomasi sinkron (run_web_automation) bisa berjalan lama.
+timeout_secs = 600
+
+# Urutan = urutan fallback. Kunci pertama adalah kunci utama.
+[[upstream.keys]]
+name = "utama"
+env = "TINYFISH_KEY_1"
+
+[[upstream.keys]]
+name = "cadangan1"
+env = "TINYFISH_KEY_2"
+
+[[upstream.keys]]
+name = "cadangan2"
+env = "TINYFISH_KEY_3"
+
+[fallback]
+# Lama kunci diistirahatkan setelah gagal. Batas kecepatan memakai Retry-After dari
+# TinyFish, dan kuota gratis harian diistirahatkan sampai 00:00 UTC.
+cooldown_secs = 300
+# Kunci dengan saldo di bawah angka ini dilewati untuk layanan berbayar.
+min_balance_usd = 2.0
+wallet_refresh_secs = 300
+# Kelompok layanan yang memotong saldo. Search dan fetch gratis di paket Hobby.
+paid_groups = ["agent", "research", "monitor", "dataset", "browser"]
+
+[server]
+listen = "127.0.0.1:8787"
+
+[tools]
+# top_up_wallet selalu diblok walau tidak ditulis di sini.
+blocked = ["top_up_wallet"]
+cache_secs = 600
+
+[storage]
+path = "gateway.db"
