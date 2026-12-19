@@ -3,6 +3,7 @@
 pub mod access;
 pub mod agents;
 pub mod config;
+pub mod dashboard;
 pub mod gateway;
 pub mod pool;
 pub mod pricing;

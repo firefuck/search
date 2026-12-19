@@ -45,16 +45,30 @@ pub async fn serve_stdio(gw: Arc<Gateway>, caller: Caller) -> Result<()> {
     Ok(())
 }
 
+/// Router lengkap: MCP di `/mcp`, dashboard di `/dashboard` (token admin dari lingkungan).
 pub fn router(gw: Arc<Gateway>) -> Router {
+    let token = std::env::var(crate::dashboard::ADMIN_TOKEN_ENV).ok();
+    router_with_admin(gw, token)
+}
+
+pub fn router_with_admin(gw: Arc<Gateway>, admin_token: Option<String>) -> Router {
+    let admin = crate::dashboard::Admin::new(gw.clone(), admin_token);
     Router::new()
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(gw)
+        .merge(crate::dashboard::router(admin))
 }
 
 pub async fn serve_http(gw: Arc<Gateway>, listen: &str) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!("gateway MCP mendengarkan di http://{}/mcp", listener.local_addr()?);
+    let addr = listener.local_addr()?;
+    tracing::info!("gateway MCP mendengarkan di http://{addr}/mcp");
+    if std::env::var(crate::dashboard::ADMIN_TOKEN_ENV).is_ok_and(|t| !t.trim().is_empty()) {
+        tracing::info!("dashboard di http://{addr}/dashboard");
+    } else {
+        tracing::info!("dashboard mati; isi {} untuk menyalakannya", crate::dashboard::ADMIN_TOKEN_ENV);
+    }
     axum::serve(listener, router(gw)).with_graceful_shutdown(shutdown()).await?;
     Ok(())
 }

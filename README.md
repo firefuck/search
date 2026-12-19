@@ -65,6 +65,12 @@ C-lite, Hermes dan OpenClaw. Gateway tersambung ke MCP resmi TinyFish
 - **Log.** Setiap panggilan dicatat: waktu, agen, tool, kunci TinyFish yang menjawab,
   status (`ok`, `error`, `ditolak`), durasi, perkiraan biaya dan catatan error.
 
+- **Dashboard.** Halaman `/dashboard` di server HTTP: saldo dan status istirahat tiap akun
+  TinyFish, kunci agen (buat, ganti, cabut, ubah izin), limit request dan biaya beserta
+  pemakaiannya, log 100 panggilan terakhir per agen, dan tabel harga. Dirender di server
+  tanpa JavaScript, ikut tema terang/gelap perangkat. Aktif hanya kalau
+  `SEARCH_GATEWAY_ADMIN_TOKEN` diisi; masuk dengan token itu.
+
 Setiap hasil membawa `_meta["search-gateway/akun"]`, nama kunci yang menjawab.
 
 ## Menjalankan
@@ -102,6 +108,9 @@ Dua cara agen tersambung:
   lewat Cloudflare Tunnel, arahkan tunnel ke `http://127.0.0.1:8787`.
 - **stdio**, gateway dijalankan oleh agen di mesin yang sama:
   `search-gateway stdio --agent-key sgw_...` (atau variabel `SEARCH_GATEWAY_AGENT_KEY`).
+
+Cara memasang di server Debian (systemd dan Cloudflare Tunnel) ada di
+[docs/deploy.md](docs/deploy.md).
 
 Opsi `--config` dan `--env-file` menunjuk file lain. Log ke stderr, atur dengan
 `SEARCH_GATEWAY_LOG=debug`.
